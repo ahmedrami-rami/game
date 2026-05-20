@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#4ab0e8" />
+  <title>البحر والسماء</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #02213d;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Tahoma", sans-serif;
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-user-select: none;
+      user-select: none;
+      overscroll-behavior: none;
+    }
+    #canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      cursor: crosshair;
+    }
+    .overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 16px;
+      background: rgba(2, 33, 61, 0.55);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 10;
+      padding: 24px;
+      text-align: center;
+    }
+    .overlay.hidden { display: none; }
+    .overlay h1 {
+      color: #fff;
+      font-size: clamp(22px, 5vw, 36px);
+      font-weight: 700;
+      text-shadow: 0 4px 20px rgba(0,0,0,0.4);
+    }
+    .overlay p {
+      color: rgba(255,255,255,0.9);
+      font-size: clamp(14px, 3.5vw, 18px);
+      max-width: 520px;
+      line-height: 1.7;
+      text-shadow: 0 2px 8px rgba(0,0,0,0.3);
+    }
+    .start-btn {
+      padding: 14px 36px;
+      font-size: clamp(16px, 4vw, 19px);
+      font-weight: 600;
+      font-family: inherit;
+      border: none;
+      border-radius: 999px;
+      background: linear-gradient(135deg, #ffd86b, #ffb347);
+      color: #4a2c00;
+      cursor: pointer;
+      box-shadow: 0 10px 30px rgba(255, 179, 71, 0.4), inset 0 1px 0 rgba(255,255,255,0.5);
+      transition: transform 0.15s ease, box-shadow 0.2s ease;
+    }
+    .start-btn:hover { transform: translateY(-2px); box-shadow: 0 14px 36px rgba(255, 179, 71, 0.5), inset 0 1px 0 rgba(255,255,255,0.5); }
+    .start-btn:active { transform: translateY(0); }
+    .hint {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 8px 14px;
+      background: rgba(255,255,255,0.18);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      color: #fff;
+      border-radius: 999px;
+      font-size: 13px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.6s ease;
+      white-space: nowrap;
+      z-index: 5;
+      text-shadow: 0 1px 4px rgba(0,0,0,0.3);
+    }
+    .hint.show { opacity: 0.85; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas"></canvas>
+
+  <div id="overlay" class="overlay">
+    <h1>البحر والسماء</h1>
+    <p id="overlayText">حرّك هاتفك أو هزّه لتموّج البحر، أو حرّك الماوس فوق الماء ليفسح لك مكانًا.</p>
+    <button id="startBtn" class="start-btn">ابدأ</button>
+  </div>
+
+  <div id="hint" class="hint"></div>
+
+  <script>
+  (() => {
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const overlay = document.getElementById('overlay');
+    const overlayText = document.getElementById('overlayText');
+    const startBtn = document.getElementById('startBtn');
+    const hintEl = document.getElementById('hint');
+
+    const isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+    const DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+    // ---------- Canvas sizing ----------
+    let W = 0, H = 0, waterLine = 0;
+    const COL_W = 5; // logical px between columns
+    let columns = [];
+
+    function resize() {
+      const cssW = window.innerWidth;
+      const cssH = window.innerHeight;
+      canvas.width = Math.floor(cssW * DPR);
+      canvas.height = Math.floor(cssH * DPR);
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
+      W = canvas.width;
+      H = canvas.height;
+      waterLine = H * 0.5;
+
+      const colWPx = COL_W * DPR;
+      const count = Math.ceil(W / colWPx) + 2;
+      const old = columns;
+      columns = new Array(count);
+      for (let i = 0; i < count; i++) {
+        columns[i] = old[i] || { h: 0, v: 0 };
+      }
+    }
+    window.addEventListener('resize', resize);
+    window.addEventListener('orientationchange', () => setTimeout(resize, 100));
+    resize();
+
+    // ---------- Water physics ----------
+    // Each column has an offset (h) from rest baseline and a velocity (v).
+    // Tilt shifts the rest baseline linearly across width => natural sloshing.
+    const TENSION = 0.022;   // restoring spring stiffness
+    const DAMPING = 0.018;   // velocity damping
+    const SPREAD  = 0.16;    // wave propagation between neighbors
+    const MAX_H_FACTOR = 0.18; // clamp wave amplitude relative to half-screen
+
+    let tiltSlope = 0;       // current target slope (px per column index)
+    let tiltDisplay = 0;     // smoothed value used for visuals
+    const TILT_PX_PER_G = 0; // unused, slope handled directly below
+
+    function disturb(centerColIdx, force, radius = 4) {
+      for (let d = -radius; d <= radius; d++) {
+        const i = centerColIdx + d;
+        if (i < 1 || i >= columns.length - 1) continue;
+        const t = d / (radius + 1);
+        const w = Math.exp(-t * t * 4); // gaussian falloff
+        columns[i].v += force * w;
+      }
+    }
+
+    function disturbAtX(xPx, force, radiusPx = 24) {
+      const colWPx = COL_W * DPR;
+      const idx = Math.floor(xPx / colWPx);
+      const rad = Math.max(2, Math.round(radiusPx / colWPx));
+      disturb(idx, force, rad);
+    }
+
+    function step() {
+      const n = columns.length;
+      const center = (n - 1) / 2;
+      const maxH = H * MAX_H_FACTOR;
+
+      // Spring toward tilted rest line
+      for (let i = 0; i < n; i++) {
+        const c = columns[i];
+        const rest = tiltSlope * (i - center);
+        const dx = c.h - rest;
+        c.v += -TENSION * dx - DAMPING * c.v;
+        c.h += c.v;
+        if (c.h > maxH) { c.h = maxH; c.v *= -0.3; }
+        else if (c.h < -maxH) { c.h = -maxH; c.v *= -0.3; }
+      }
+
+      // Wave propagation (relaxation passes)
+      for (let pass = 0; pass < 4; pass++) {
+        for (let i = 1; i < n - 1; i++) {
+          const dl = SPREAD * (columns[i].h - columns[i - 1].h);
+          const dr = SPREAD * (columns[i].h - columns[i + 1].h);
+          columns[i - 1].v += dl;
+          columns[i + 1].v += dr;
+          columns[i].v -= (dl + dr);
+        }
+      }
+
+      // Smooth visual tilt for rendering offset
+      tiltDisplay += (tiltSlope - tiltDisplay) * 0.12;
+    }
+
+    // ---------- Mouse "parting the sea" (desktop) ----------
+    let mouseX = -1, mouseY = -1, mouseInside = false;
+    canvas.addEventListener('mousemove', (e) => {
+      mouseX = e.clientX * DPR;
+      mouseY = e.clientY * DPR;
+      mouseInside = true;
+    });
+    canvas.addEventListener('mouseenter', () => { mouseInside = true; });
+    canvas.addEventListener('mouseleave', () => { mouseInside = false; });
+
+    function applyMouseParting() {
+      if (!mouseInside) return;
+      const colWPx = COL_W * DPR;
+
+      // Distance from cursor to current water surface
+      const idx = Math.floor(mouseX / colWPx);
+      if (idx < 1 || idx >= columns.length - 1) return;
+
+      // Only act when cursor is at or below the resting waterline (in water region)
+      if (mouseY < waterLine - 30 * DPR) return;
+
+      // Target depth = how far below waterline cursor is, plus a small margin
+      const desiredDepth = (mouseY - waterLine) + 25 * DPR;
+      const radius = 80 * DPR; // horizontal influence radius
+      const radiusCols = Math.max(4, Math.round(radius / colWPx));
+
+      for (let d = -radiusCols; d <= radiusCols; d++) {
+        const i = idx + d;
+        if (i < 1 || i >= columns.length - 1) continue;
+        const t = d / radiusCols;
+        const fall = Math.exp(-t * t * 2.4); // smooth gaussian parting
+        const target = desiredDepth * fall;
+        // Pull surface down toward target (offset positive = surface lower => empty space)
+        const c = columns[i];
+        const diff = target - c.h;
+        c.v += diff * 0.18;
+        c.v *= 0.86; // extra damping near cursor for clean hole
+      }
+    }
+
+    // ---------- Device motion (mobile) ----------
+    let lastAccel = { x: 0, y: 0, z: 0 };
+    let smoothAccelX = 0; // smoothed lateral component used for tilt
+    let motionEnabled = false;
+
+    function getOrientationAngle() {
+      if (screen.orientation && typeof screen.orientation.angle === 'number') {
+        return screen.orientation.angle;
+      }
+      return window.orientation || 0;
+    }
+
+    function onDeviceMotion(e) {
+      const acc = e.accelerationIncludingGravity || e.acceleration;
+      if (!acc || acc.x == null) return;
+
+      // Pick lateral axis based on screen orientation so tilt always matches "left/right" on screen
+      const angle = getOrientationAngle();
+      let lateral, vertical;
+      switch (angle) {
+        case 90:  lateral = -acc.y; vertical = acc.x; break;
+        case -90:
+        case 270: lateral =  acc.y; vertical = -acc.x; break;
+        case 180: lateral = -acc.x; vertical = -acc.y; break;
+        default:  lateral =  acc.x; vertical = acc.y; break; // 0 / portrait
+      }
+
+      // Smooth lateral acceleration (gravity component dominates when phone is tilted)
+      smoothAccelX = smoothAccelX * 0.82 + lateral * 0.18;
+
+      // Map gravity-projected lateral (~ -10..10 m/s^2) to a slope per column (px per index)
+      // Stronger tilt => bigger slope but capped for sanity.
+      const colWPx = COL_W * DPR;
+      const slopePerG = (H * 0.012) / colWPx; // tuned visually
+      const target = Math.max(-1.2, Math.min(1.2, smoothAccelX / 9.81)) * slopePerG * colWPx;
+      tiltSlope = target;
+
+      // Detect shake / sudden jolts and convert into impulses on the surface.
+      const jx = lateral - lastAccel.x;
+      const jy = vertical - lastAccel.y;
+      const jerk = Math.hypot(jx, jy);
+      lastAccel = { x: lateral, y: vertical, z: acc.z || 0 };
+
+      if (jerk > 2.2) {
+        const power = Math.min(jerk, 25);
+        // Shake creates impulses across the whole surface, biased toward direction of motion
+        const bias = Math.max(-1, Math.min(1, jx / (Math.abs(jx) + Math.abs(jy) + 0.001)));
+        const focusX = W * (0.5 + bias * 0.35);
+        disturbAtX(focusX, -power * DPR * 1.2, 60 * DPR);
+        // Also a smaller secondary disturbance on the opposite side for that "sloshing" feel
+        const oppX = W - focusX;
+        disturbAtX(oppX, power * DPR * 0.5, 50 * DPR);
+      }
+    }
+
+    async function enableMotion() {
+      // iOS 13+ requires explicit permission, must be triggered by a user gesture.
+      try {
+        if (typeof DeviceMotionEvent !== 'undefined' &&
+            typeof DeviceMotionEvent.requestPermission === 'function') {
+          const res = await DeviceMotionEvent.requestPermission();
+          if (res !== 'granted') return false;
+        }
+        window.addEventListener('devicemotion', onDeviceMotion, { passive: true });
+        motionEnabled = true;
+        return true;
+      } catch (err) {
+        console.warn('DeviceMotion not available:', err);
+        return false;
+      }
+    }
+
+    // ---------- Touch fallback (mobile parting) ----------
+    canvas.addEventListener('touchmove', (e) => {
+      if (!e.touches || e.touches.length === 0) return;
+      const t = e.touches[0];
+      mouseX = t.clientX * DPR;
+      mouseY = t.clientY * DPR;
+      mouseInside = true;
+      // Lighter parting on touch so it doesn't fight the tilt sloshing
+      const colWPx = COL_W * DPR;
+      const idx = Math.floor(mouseX / colWPx);
+      if (idx >= 1 && idx < columns.length - 1 && mouseY > waterLine - 20 * DPR) {
+        disturb(idx, -3 * DPR, 5);
+      }
+    }, { passive: true });
+    canvas.addEventListener('touchend', () => { mouseInside = false; });
+
+    // ---------- Rendering ----------
+    // Clouds
+    const clouds = [
+      { x: 0.15, y: 0.18, s: 1.0, vx: 0.00004 },
+      { x: 0.55, y: 0.10, s: 0.7, vx: 0.00003 },
+      { x: 0.82, y: 0.22, s: 1.2, vx: 0.00005 },
+    ];
+
+    function drawCloud(cx, cy, scale) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(scale, scale);
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 28 * DPR, 0, Math.PI * 2);
+      ctx.arc(28 * DPR, -8 * DPR, 22 * DPR, 0, Math.PI * 2);
+      ctx.arc(54 * DPR, 0, 26 * DPR, 0, Math.PI * 2);
+      ctx.arc(28 * DPR, 8 * DPR, 24 * DPR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function render(now) {
+      // ---- Sky ----
+      const sky = ctx.createLinearGradient(0, 0, 0, waterLine);
+      sky.addColorStop(0, '#3aa3df');
+      sky.addColorStop(0.6, '#8fcfee');
+      sky.addColorStop(1, '#e3f3fb');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, W, waterLine);
+
+      // ---- Sun + glow ----
+      const sunX = W * 0.78;
+      const sunY = waterLine * 0.32;
+      const sunR = Math.min(W, H) * 0.045;
+      const glow = ctx.createRadialGradient(sunX, sunY, sunR * 0.3, sunX, sunY, sunR * 5);
+      glow.addColorStop(0, 'rgba(255, 240, 200, 0.9)');
+      glow.addColorStop(0.35, 'rgba(255, 220, 150, 0.35)');
+      glow.addColorStop(1, 'rgba(255, 220, 150, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, W, waterLine);
+      ctx.fillStyle = '#fff6d6';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ---- Clouds (slow drift) ----
+      for (const cl of clouds) {
+        cl.x += cl.vx;
+        if (cl.x > 1.2) cl.x = -0.2;
+        drawCloud(cl.x * W, cl.y * waterLine, cl.s * (W / 1200) * 1.4);
+      }
+
+      // ---- Water surface path ----
+      const colWPx = COL_W * DPR;
+      const n = columns.length;
+
+      // Helper to get screen Y of column i
+      const surfaceY = (i) => waterLine + columns[i].h;
+
+      ctx.beginPath();
+      ctx.moveTo(0, H);
+      ctx.lineTo(0, surfaceY(0));
+      for (let i = 1; i < n; i++) {
+        const x = i * colWPx;
+        // Smooth using quadratic curves between midpoints for nicer water
+        const xPrev = (i - 1) * colWPx;
+        const yPrev = surfaceY(i - 1);
+        const yCur = surfaceY(i);
+        const mx = (xPrev + x) / 2;
+        const my = (yPrev + yCur) / 2;
+        ctx.quadraticCurveTo(xPrev, yPrev, mx, my);
+      }
+      ctx.lineTo(W, surfaceY(n - 1));
+      ctx.lineTo(W, H);
+      ctx.closePath();
+
+      const water = ctx.createLinearGradient(0, waterLine - 20, 0, H);
+      water.addColorStop(0, '#1a7eb8');
+      water.addColorStop(0.25, '#0d5c92');
+      water.addColorStop(0.7, '#053f6c');
+      water.addColorStop(1, '#02213d');
+      ctx.fillStyle = water;
+      ctx.fill();
+
+      // ---- Sun reflection on water (vertical streak) ----
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(0, surfaceY(0));
+      for (let i = 1; i < n; i++) {
+        const x = i * colWPx;
+        ctx.lineTo(x, surfaceY(i));
+      }
+      ctx.lineTo(W, H);
+      ctx.lineTo(0, H);
+      ctx.closePath();
+      ctx.clip();
+
+      const refl = ctx.createLinearGradient(sunX, waterLine, sunX, H);
+      refl.addColorStop(0, 'rgba(255, 240, 200, 0.55)');
+      refl.addColorStop(1, 'rgba(255, 240, 200, 0)');
+      ctx.fillStyle = refl;
+      const reflW = sunR * 2.6;
+      ctx.fillRect(sunX - reflW / 2, waterLine, reflW, H - waterLine);
+      ctx.restore();
+
+      // ---- Glossy highlight line on the water surface ----
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1.5 * DPR;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = i * colWPx;
+        const y = surfaceY(i);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // Subtle second highlight slightly below for depth
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 1 * DPR;
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const x = i * colWPx;
+        const y = surfaceY(i) + 4 * DPR;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    // ---------- Main loop ----------
+    let running = false;
+    function loop() {
+      applyMouseParting();
+      step();
+      render();
+      if (running) requestAnimationFrame(loop);
+    }
+
+    // ---------- Hint helpers ----------
+    let hintTimer = 0;
+    function showHint(text, ms = 2600) {
+      hintEl.textContent = text;
+      hintEl.classList.add('show');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => hintEl.classList.remove('show'), ms);
+    }
+
+    // ---------- Start flow ----------
+    function setOverlayText() {
+      if (isTouchDevice) {
+        overlayText.textContent = 'حرّك هاتفك أو هزّه بلطف ليتموّج البحر معك. المس الماء لتلمس موجة صغيرة.';
+      } else {
+        overlayText.textContent = 'حرّك مؤشر الماوس فوق الماء ليفسح لك مكانًا، وكلما نزلت أعمق اتسعت الفجوة.';
+      }
+    }
+    setOverlayText();
+
+    startBtn.addEventListener('click', async () => {
+      if (isTouchDevice) {
+        const ok = await enableMotion();
+        if (!ok) {
+          showHint('تعذّر تفعيل مستشعر الحركة. ستظل تستطيع لمس البحر.', 3600);
+        } else {
+          showHint('حرّك الهاتف بلطف… 🌊', 2400);
+        }
+      } else {
+        showHint('حرّك الماوس فوق البحر… 🐭🌊', 2400);
+      }
+      overlay.classList.add('hidden');
+      running = true;
+      requestAnimationFrame(loop);
+    });
+
+    // Render one static frame behind the overlay so it doesn't look black
+    render();
+  })();
+  </script>
+</body>
+</html>
